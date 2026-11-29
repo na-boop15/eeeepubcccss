@@ -312,10 +312,10 @@ input[type=color]::-webkit-color-swatch{border:none;border-radius:50%;}
     <div class="sec-desc">텍본 파일을 올리거나 붙여넣으면 회차를 자동으로 나눠줄게요. (1화 · 제1장 · 번외/외전 · 프롤로그/에필로그 등 자동 인식)</div>
     <div class="dropzone" id="txtDrop">
       <div class="dz-icon">＋</div>
-      <div class="dz-t">TXT 파일 선택 또는 드래그</div>
-      <div class="dz-s">여러 권 파일을 한번에 올려도 순서대로 이어붙여요</div>
+      <div class="dz-t">TXT 또는 ZIP 파일 선택 또는 드래그</div>
+      <div class="dz-s">여러 권 파일을 한번에 올려도 순서대로 이어붙여요 · ZIP 안의 TXT도 자동으로 불러와요</div>
     </div>
-    <input type="file" id="txtInput" accept=".txt,text/plain" multiple style="display:none">
+    <input type="file" id="txtInput" accept=".txt,.zip,text/plain,application/zip,application/x-zip-compressed" multiple style="display:none">
     <div id="txtFileList" style="margin-top:10px;"></div>
     <details style="margin-top:10px;">
       <summary style="font-size:12px;color:var(--ink-faint);cursor:pointer;">직접 붙여넣기</summary>
@@ -733,7 +733,7 @@ var txtInput=document.getElementById('txtInput');
 document.getElementById('txtDrop').addEventListener('click', function(){ txtInput.click(); });
 txtInput.addEventListener('change', function(e){ addTxtFiles(Array.prototype.slice.call(e.target.files)); });
 setupDrop('txtDrop', function(files){
-  addTxtFiles(files.filter(function(f){return /\.txt$/i.test(f.name) || f.type==='text/plain';}));
+  addTxtFiles(files.filter(function(f){return /\.(txt|zip)$/i.test(f.name) || f.type==='text/plain' || /zip/i.test(f.type);}));
 });
 
 function decodeBytes(buf){
@@ -745,19 +745,58 @@ function decodeBytes(buf){
   }
 }
 
-function addTxtFiles(files){
-  if(!files.length) return;
-  var remaining=files.length;
-  files.forEach(function(file){
-    var reader=new FileReader();
-    reader.onload=function(e){
-      var text=decodeBytes(e.target.result);
-      S.ms.files.push({name:file.name, text:text});
-      remaining--;
-      if(remaining===0) renderTxtFileList();
-    };
-    reader.readAsArrayBuffer(file);
+function readFileBuf(file){
+  return new Promise(function(resolve,reject){
+    var r=new FileReader();
+    r.onload=function(e){ resolve(e.target.result); };
+    r.onerror=function(){ reject(new Error('파일 읽기 실패')); };
+    r.readAsArrayBuffer(file);
   });
+}
+
+/* ZIP 안의 .txt를 파일명 순(숫자 자연 정렬)으로 꺼낸다 */
+async function readTxtEntriesFromZip(file){
+  var zip=await JSZip.loadAsync(file,{decodeFileName:function(bytes){
+    var u=(bytes instanceof Uint8Array)?bytes:new Uint8Array(bytes);
+    try{ return new TextDecoder('utf-8',{fatal:true}).decode(u); }
+    catch(e){ try{ return new TextDecoder('euc-kr').decode(u); }catch(e2){ return new TextDecoder('utf-8').decode(u); } }
+  }});
+  var entries=[];
+  zip.forEach(function(path,entry){
+    if(entry.dir) return;
+    if(!/\.txt$/i.test(path)) return;
+    if(/(^|\/)__MACOSX\//.test(path) || /(^|\/)\._/.test(path)) return;
+    entries.push({path:path, entry:entry});
+  });
+  entries.sort(function(a,b){ return a.path.localeCompare(b.path,'ko',{numeric:true}); });
+  var out=[];
+  for(var i=0;i<entries.length;i++){
+    var buf=await entries[i].entry.async('arraybuffer');
+    out.push({name:entries[i].path.split('/').pop(), text:decodeBytes(buf)});
+  }
+  return out;
+}
+
+async function addTxtFiles(files){
+  if(!files.length) return;
+  for(var i=0;i<files.length;i++){
+    var file=files[i];
+    try{
+      if(/\.zip$/i.test(file.name) || /zip/i.test(file.type)){
+        var list=await readTxtEntriesFromZip(file);
+        if(!list.length){ toast('ZIP 안에 TXT 파일이 없어요: '+file.name); continue; }
+        list.forEach(function(it){
+          S.ms.files.push({name:file.name+' › '+it.name, text:it.text});
+        });
+      }else{
+        var buf=await readFileBuf(file);
+        S.ms.files.push({name:file.name, text:decodeBytes(buf)});
+      }
+    }catch(err){
+      toast('불러오기 실패: '+file.name+' ('+(err&&err.message?err.message:err)+')');
+    }
+  }
+  renderTxtFileList();
 }
 
 function renderTxtFileList(){
